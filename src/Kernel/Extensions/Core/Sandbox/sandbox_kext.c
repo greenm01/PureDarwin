@@ -59,6 +59,7 @@ struct sb_kprofile {
 	uint32_t strings_size;
 	uint32_t denied_task_ports;
 	uint32_t denied_exec_modes;
+	bool confine_proc_info;
 	vm_size_t alloc_size;
 	const struct sb_rule *rules;
 	const char *strings;
@@ -256,7 +257,8 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 	    header->version != SB_PROFILE_VERSION_STRICT && header->version != SB_PROFILE_VERSION_PIDINFO &&
 	    header->version != SB_PROFILE_VERSION_SYSCTL && header->version != SB_PROFILE_VERSION_MACH_PREFIX &&
 	    header->version != SB_PROFILE_VERSION_TASK_PORTS &&
-	    header->version != SB_PROFILE_VERSION_EXEC_MODE) ||
+	    header->version != SB_PROFILE_VERSION_EXEC_MODE &&
+	    header->version != SB_PROFILE_VERSION_PROC_INFO) ||
 	    header->default_action > SB_ACTION_DENY) {
 		goto fail;
 	}
@@ -279,6 +281,13 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 		bool xpc = r->filter == SB_FILTER_XPC_SERVICE_NAME || r->filter == SB_FILTER_XPC_SERVICE_REGEX;
 		bool global_prefix = r->filter == SB_FILTER_MACH_GLOBAL_PREFIX;
 
+		if ((r->ops & SB_OP_PROC_INFO_OUTSIDE) != 0) {
+			if (chain != 0 || !sb_proc_info_rule_valid(kp->version, r)) {
+				goto fail;
+			}
+			kp->confine_proc_info = true;
+			continue;
+		}
 		if ((r->ops & SB_OP_EXEC_MODES) != 0) {
 			if (chain != 0 || !sb_exec_mode_rule_valid(kp->version, r)) {
 				goto fail;
@@ -1679,23 +1688,42 @@ sb_system_check_sysctlbyname(kauth_cred_t cred, const char *namestring, int *nam
 }
 
 static int
-sb_proc_check_proc_info(kauth_cred_t cred, struct proc *target, int callnum, int flavor)
+sb_process_info(kauth_cred_t cred, struct proc *target, bool pidinfo)
 {
 	const struct sb_kprofile *kp = sb_cred_profile(cred);
 
-	if (callnum != PROC_INFO_CALL_PIDINFO || kp == NULL || kp->version < SB_PROFILE_VERSION_PIDINFO) {
+	if (kp == NULL || kp->version < SB_PROFILE_VERSION_PIDINFO || (!pidinfo && !kp->confine_proc_info)) {
 		return 0;
 	}
+	/* LISTPIDS has no single target. Its results cannot be confined to this profile. */
 	if (target == NULL) {
-		return ESRCH;
+		return kp->confine_proc_info ? EPERM : ESRCH;
 	}
 	/* XNU passes a referenced target. Compare profile identity, never the PID or the profile bytes. */
 	kauth_cred_t target_cred = kauth_cred_proc_ref(target);
 	bool same_sandbox = sb_cred_profile(target_cred) == kp;
 	kauth_cred_unref(&target_cred);
-
+	if (kp->confine_proc_info && !same_sandbox) {
+		return EPERM;
+	}
+	if (!pidinfo) {
+		return sb_profile_default(kp) == SB_ACTION_ALLOW ? 0 : EPERM;
+	}
 	return sb_pidinfo_allowed(kp->rules, kp->rule_count, kp->default_action,
 	    target == current_proc(), same_sandbox) ? 0 : EPERM;
+}
+
+static int
+sb_proc_check_proc_info(kauth_cred_t cred, struct proc *target, int callnum, int flavor)
+{
+	return sb_process_info(cred, target, callnum == PROC_INFO_CALL_PIDINFO);
+}
+
+/* XNU dispatches code signature queries separately from proc_info. */
+static int
+sb_proc_check_get_cs_info(kauth_cred_t cred, struct proc *target, unsigned int op)
+{
+	return sb_process_info(cred, target, false);
 }
 
 static int
@@ -2092,6 +2120,7 @@ static struct mac_policy_ops sb_ops = {
 	.mpo_policy_syscall = sb_policy_syscall,
 	.mpo_proc_check_signal = sb_proc_check_signal,
 	.mpo_proc_check_proc_info = sb_proc_check_proc_info,
+	.mpo_proc_check_get_cs_info = sb_proc_check_get_cs_info,
 	.mpo_system_check_sysctlbyname = sb_system_check_sysctlbyname,
 	.mpo_socket_check_bind = sb_socket_check_bind,
 	.mpo_socket_check_connect = sb_socket_check_connect,

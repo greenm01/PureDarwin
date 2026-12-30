@@ -77,6 +77,7 @@ struct compiler {
 	bool has_mach_prefix;
 	bool has_task_ports;
 	bool has_exec_mode;
+	bool has_proc_info;
 	bool has_transport;
 	bool supports_iokit_open;
 	bool has_iokit_open;
@@ -155,6 +156,7 @@ static const struct operation strict_operations[] = {
 	{ "mach-task-inspect", SB_OP_TASK_INSPECT },
 	{ "mach-task-name", SB_OP_TASK_NAME },
 	{ "process-info-pidinfo", SB_OP_PIDINFO },
+	{ "process-info*", SB_OP_PROC_INFO_OUTSIDE },
 	{ "file-ioctl", SB_OP_FILE_IOCTL },
 	{ "system-fcntl", SB_OP_SYSTEM_FCNTL },
 	// launchd asks the kernel about these (global-name and local-name filters)
@@ -2397,6 +2399,20 @@ names_gpu(const struct node *n, bool in_iokit)
 	return false;
 }
 
+/* Only the exact negative target predicate can be enforced as a profile-wide restriction. */
+static bool
+outside_sandbox(const struct node *f)
+{
+	if (f->type != NODE_LIST || f->count != 2 || f->items[0]->type != NODE_SYMBOL ||
+	    strcmp(f->items[0]->text, "require-not") != 0) {
+		return false;
+	}
+	const struct node *target = f->items[1];
+	return target->type == NODE_LIST && target->count == 2 &&
+	    target->items[0]->type == NODE_SYMBOL && strcmp(target->items[0]->text, "target") == 0 &&
+	    target->items[1]->type == NODE_SYMBOL && strcmp(target->items[1]->text, "same-sandbox") == 0;
+}
+
 static void
 compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 {
@@ -2457,6 +2473,17 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 		if (strncmp(form->items[i]->text, "mach-lookup", 11) == 0 || strcmp(form->items[i]->text, "mach*") == 0) {
 			mach_lookup = true;
 		}
+	}
+	if (ops & SB_OP_PROC_INFO_OUTSIDE) {
+		if (ops != SB_OP_PROC_INFO_OUTSIDE || action != SB_ACTION_DENY || i != 2 ||
+		    form->count != 3 || !outside_sandbox(form->items[2])) {
+			fail(c, form->line, "process-info* requires a deny outside the same sandbox");
+			return;
+		}
+		c->has_proc_info = true;
+		c->has_pidinfo = true; /* Keep the default for PIDINFO within the sandbox. */
+		emit_rule(c, form->line, ops, action, SB_FILTER_ANY, NULL);
+		return;
 	}
 	if (c->strict && i < form->count) {
 		const struct node *f = form->items[i];
@@ -3175,6 +3202,9 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		if (c.strict) {
 			supported_ops = SB_OP_ALL | SB_OP_EXPLICIT_ONLY | SB_OP_MACH_REGISTER | SB_OP_SYSTEM_SOCKET;
 		}
+		if (c.has_proc_info) {
+			supported_ops |= SB_OP_PROC_INFO_OUTSIDE;
+		}
 		if (c.has_exec_mode) {
 			supported_ops |= SB_OP_EXEC_MODES;
 		}
@@ -3195,7 +3225,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.has_exec_mode ? SB_PROFILE_VERSION_EXEC_MODE :
+			.version = c.has_proc_info ? SB_PROFILE_VERSION_PROC_INFO :
+			    c.has_exec_mode ? SB_PROFILE_VERSION_EXEC_MODE :
 			    c.has_task_ports ? SB_PROFILE_VERSION_TASK_PORTS :
 			    c.has_mach_prefix ? SB_PROFILE_VERSION_MACH_PREFIX :
 			    c.has_sysctl_read ? SB_PROFILE_VERSION_SYSCTL :
