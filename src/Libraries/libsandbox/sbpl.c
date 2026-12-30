@@ -75,6 +75,7 @@ struct compiler {
 	bool has_sysctl_read;
 	bool has_mach_lookup;
 	bool has_mach_prefix;
+	bool has_task_ports;
 	bool has_transport;
 	bool supports_iokit_open;
 	bool has_iokit_open;
@@ -148,6 +149,10 @@ static const struct operation operations[] = {
 static const struct operation strict_operations[] = {
 	{ "default", SB_OP_ALL | SB_OP_IOKIT_OPEN | SB_OP_PIDINFO | SB_OP_SYSCTL_READ },
 	{ "sysctl-read", SB_OP_SYSCTL_READ },
+	{ "mach-priv-task-port", SB_OP_TASK_CONTROL },
+	{ "mach-task-read", SB_OP_TASK_READ },
+	{ "mach-task-inspect", SB_OP_TASK_INSPECT },
+	{ "mach-task-name", SB_OP_TASK_NAME },
 	{ "process-info-pidinfo", SB_OP_PIDINFO },
 	{ "file-ioctl", SB_OP_FILE_IOCTL },
 	{ "system-fcntl", SB_OP_SYSTEM_FCNTL },
@@ -2444,6 +2449,15 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 			mach_lookup = true;
 		}
 	}
+	if (ops & SB_OP_TASK_PORTS) {
+		if (action != SB_ACTION_DENY || (ops & ~SB_OP_TASK_PORTS) != 0 || i != form->count) {
+			fail(c, form->line, "task port rules require an unconditional deny of task port operations");
+			return;
+		}
+		c->has_task_ports = true;
+		emit_rule(c, form->line, ops, action, SB_FILTER_ANY, NULL);
+		return;
+	}
 	if (sysctl_read && (ops != SB_OP_SYSCTL_READ || i != 2)) {
 		fail(c, form->line, "sysctl-read must stand alone");
 		return;
@@ -3135,6 +3149,9 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		if (c.strict) {
 			supported_ops = SB_OP_ALL | SB_OP_EXPLICIT_ONLY | SB_OP_MACH_REGISTER | SB_OP_SYSTEM_SOCKET;
 		}
+		if (c.has_task_ports) {
+			supported_ops |= SB_OP_TASK_PORTS;
+		}
 		if (c.has_sysctl_read) {
 			supported_ops |= SB_OP_SYSCTL_READ;
 		}
@@ -3149,7 +3166,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.has_mach_prefix ? SB_PROFILE_VERSION_MACH_PREFIX :
+			.version = c.has_task_ports ? SB_PROFILE_VERSION_TASK_PORTS :
+			    c.has_mach_prefix ? SB_PROFILE_VERSION_MACH_PREFIX :
 			    c.has_sysctl_read ? SB_PROFILE_VERSION_SYSCTL :
 			    c.has_pidinfo ? SB_PROFILE_VERSION_PIDINFO :
 			    c.strict ? SB_PROFILE_VERSION_STRICT : c.has_iokit_open ? SB_PROFILE_VERSION_IOKIT_OPEN :

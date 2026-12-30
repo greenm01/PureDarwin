@@ -56,6 +56,7 @@ struct sb_kprofile {
 	uint32_t default_action;
 	uint32_t rule_count;
 	uint32_t strings_size;
+	uint32_t denied_task_ports;
 	vm_size_t alloc_size;
 	const struct sb_rule *rules;
 	const char *strings;
@@ -251,7 +252,8 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 	    (header->version != SB_PROFILE_VERSION && header->version != SB_PROFILE_VERSION_SIGNAL &&
 	    header->version != SB_PROFILE_VERSION_MACH && header->version != SB_PROFILE_VERSION_TRANSPORT &&
 	    header->version != SB_PROFILE_VERSION_STRICT && header->version != SB_PROFILE_VERSION_PIDINFO &&
-	    header->version != SB_PROFILE_VERSION_SYSCTL && header->version != SB_PROFILE_VERSION_MACH_PREFIX) ||
+	    header->version != SB_PROFILE_VERSION_SYSCTL && header->version != SB_PROFILE_VERSION_MACH_PREFIX &&
+	    header->version != SB_PROFILE_VERSION_TASK_PORTS) ||
 	    header->default_action > SB_ACTION_DENY) {
 		goto fail;
 	}
@@ -274,6 +276,14 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 		bool xpc = r->filter == SB_FILTER_XPC_SERVICE_NAME || r->filter == SB_FILTER_XPC_SERVICE_REGEX;
 		bool global_prefix = r->filter == SB_FILTER_MACH_GLOBAL_PREFIX;
 
+		if ((r->ops & SB_OP_TASK_PORTS) != 0) {
+			if (kp->version < SB_PROFILE_VERSION_TASK_PORTS || (r->ops & ~SB_OP_TASK_PORTS) != 0 ||
+			    r->action != SB_ACTION_DENY || r->filter != SB_FILTER_ANY || r->flags != 0 || chain != 0) {
+				goto fail;
+			}
+			kp->denied_task_ports |= r->ops;
+			continue;
+		}
 		if (sb_rule_check_strict(kp, i, &chain) != 0) {
 			goto fail;
 		}
@@ -1914,22 +1924,45 @@ sb_proc_check_debug(kauth_cred_t cred, struct proc_ident *pident)
 	return sb_check_target(cred, pident);
 }
 
+/* An explicit denial applies even to a target sharing the requesting profile. */
+static int
+sb_check_task_port(kauth_cred_t cred, struct proc_ident *pident, mach_task_flavor_t flavor)
+{
+	const struct sb_kprofile *kp = sb_cred_profile(cred);
+
+	if (kp != NULL && kp->denied_task_ports != 0) {
+		uint32_t op;
+
+		switch (flavor) {
+		case TASK_FLAVOR_CONTROL: op = SB_OP_TASK_CONTROL; break;
+		case TASK_FLAVOR_READ: op = SB_OP_TASK_READ; break;
+		case TASK_FLAVOR_INSPECT: op = SB_OP_TASK_INSPECT; break;
+		case TASK_FLAVOR_NAME: op = SB_OP_TASK_NAME; break;
+		default: return EPERM;
+		}
+		if (kp->denied_task_ports & op) {
+			return EPERM;
+		}
+	}
+	return sb_check_target(cred, pident);
+}
+
 static int
 sb_proc_check_get_task_with_flavor(kauth_cred_t cred, struct proc_ident *pident, mach_task_flavor_t flavor)
 {
-	return sb_check_target(cred, pident);
+	return sb_check_task_port(cred, pident, flavor);
 }
 
 static int
 sb_proc_check_expose_task_with_flavor(kauth_cred_t cred, struct proc_ident *pident, mach_task_flavor_t flavor)
 {
-	return sb_check_target(cred, pident);
+	return sb_check_task_port(cred, pident, flavor);
 }
 
 static int
 sb_proc_check_task_id_token_get_task(kauth_cred_t cred, struct proc_ident *pident, mach_task_flavor_t flavor)
 {
-	return sb_check_target(cred, pident);
+	return sb_check_task_port(cred, pident, flavor);
 }
 
 static int

@@ -49,6 +49,7 @@
 /* Version 8 adds explicit sysctl-read rules to strict profiles. */
 #define SB_PROFILE_VERSION_SYSCTL 8
 #define SB_PROFILE_VERSION_MACH_PREFIX 9
+#define SB_PROFILE_VERSION_TASK_PORTS 10
 #define SB_PROFILE_MAX_SIZE   (4 * 1024 * 1024)
 
 /* Operations a rule covers. */
@@ -80,6 +81,13 @@
 #define SB_OP_PIDINFO             0x20000 /* version 7, PROC_INFO_CALL_PIDINFO only */
 
 #define SB_OP_SYSCTL_READ         0x40000 /* version 8 */
+
+/* Version 10 supports explicit, unconditional denials of task port acquisition. */
+#define SB_OP_TASK_CONTROL 0x080000
+#define SB_OP_TASK_READ    0x100000
+#define SB_OP_TASK_INSPECT 0x200000
+#define SB_OP_TASK_NAME    0x400000
+#define SB_OP_TASK_PORTS (SB_OP_TASK_CONTROL | SB_OP_TASK_READ | SB_OP_TASK_INSPECT | SB_OP_TASK_NAME)
 
 #define SB_OP_FILE_READ_ALL   (SB_OP_FILE_READ_DATA | SB_OP_FILE_READ_METADATA)
 #define SB_OP_FILE_WRITE_ALL  (SB_OP_FILE_WRITE_DATA | SB_OP_FILE_WRITE_CREATE | \
