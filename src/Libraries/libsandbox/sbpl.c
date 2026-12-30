@@ -79,6 +79,7 @@ struct compiler {
 	bool has_exec_mode;
 	bool has_proc_info;
 	bool has_signal_others;
+	bool has_program;
 	bool has_transport;
 	bool supports_iokit_open;
 	bool has_iokit_open;
@@ -1485,6 +1486,13 @@ alt_add_path(struct alternatives *a, struct compiler *c, uint8_t filter, const c
 	}
 }
 
+static bool
+program_file_filter(const struct node *f)
+{
+	return f->type == NODE_LIST && f->count > 0 && f->items[0]->type == NODE_SYMBOL &&
+	    strcmp(f->items[0]->text, "program-file") == 0;
+}
+
 static void
 collect_alternatives(struct compiler *c, const struct node *f, uint32_t ops, struct alternatives *a, unsigned depth)
 {
@@ -1505,6 +1513,10 @@ collect_alternatives(struct compiler *c, const struct node *f, uint32_t ops, str
 	}
 	if (f->type != NODE_LIST || f->count == 0 || f->items[0]->type != NODE_SYMBOL) {
 		fail(c, f->line, "expected a filter");
+		return;
+	}
+	if (c->strict && program_file_filter(f)) {
+		fail(c, f->line, "program-file must be the only filter");
 		return;
 	}
 	name = f->items[0]->text;
@@ -1992,6 +2004,10 @@ compile_filter(struct compiler *c, const struct node *f, uint32_t ops, uint8_t a
 		fail(c, f->line, "expected a filter");
 		return;
 	}
+	if (c->strict && program_file_filter(f)) {
+		fail(c, f->line, "program-file must be the only filter");
+		return;
+	}
 	name = f->items[0]->text;
 
 	// Filtered default rules do not match process targets or Mach service lookups.
@@ -2144,7 +2160,7 @@ compile_filter(struct compiler *c, const struct node *f, uint32_t ops, uint8_t a
 		fail(c, f->line, "unsupported signal filter '%s'", name);
 		return;
 	}
-	// no sandbox extension is ever issued here, so a filter that needs one matches nothing
+	// Generic extension handles confer no access. A strict program grant is bound at installation.
 	if (strcmp(name, "extension") == 0 || strcmp(name, "extension-class") == 0) {
 		return;
 	}
@@ -2477,6 +2493,21 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 		had_operation = true;
 		if (strncmp(form->items[i]->text, "mach-lookup", 11) == 0 || strcmp(form->items[i]->text, "mach*") == 0) {
 			mach_lookup = true;
+		}
+	}
+	if (c->strict && i < form->count) {
+		const struct node *f = form->items[i];
+		if (program_file_filter(f)) {
+			if (action != SB_ACTION_ALLOW || ops != SB_PROGRAM_OPS || i != 4 || form->count != 5 ||
+			    f->count != 1 || c->has_program || strcmp(form->items[1]->text, "file-read*") ||
+			    strcmp(form->items[2]->text, "process-exec*") ||
+			    strcmp(form->items[3]->text, "file-map-executable")) {
+				fail(c, f->line, "expected one program-file grant for reading and executing one file");
+				return;
+			}
+			c->has_program = true;
+			emit_rule(c, form->line, ops, action, SB_FILTER_PROGRAM, NULL);
+			return;
 		}
 	}
 	if (ops & SB_OP_PROC_INFO_OUTSIDE) {
@@ -3230,7 +3261,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.has_signal_others ? SB_PROFILE_VERSION_SIGNAL_OTHERS :
+			.version = c.has_program ? SB_PROFILE_VERSION_PROGRAM :
+			    c.has_signal_others ? SB_PROFILE_VERSION_SIGNAL_OTHERS :
 			    c.has_proc_info ? SB_PROFILE_VERSION_PROC_INFO :
 			    c.has_exec_mode ? SB_PROFILE_VERSION_EXEC_MODE :
 			    c.has_task_ports ? SB_PROFILE_VERSION_TASK_PORTS :

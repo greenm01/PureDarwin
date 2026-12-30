@@ -14,6 +14,12 @@
 /* __mac_syscall(SB_POLICY_NAME, SB_CALL_SET_PROFILE, struct sb_set_profile_args *) */
 #define SB_POLICY_NAME        "Sandbox"
 #define SB_CALL_SET_PROFILE   0
+/* Native calls require a written acknowledgement. Older kernels ignore unknown calls. */
+#define SB_CALL_SET_PROGRAM_PROFILE 0x504401
+#define SB_CALL_RETIRE_PROGRAM      0x504402
+/* The same arguments and grant, with a mandatory lifetime restriction on process creation. */
+#define SB_CALL_SET_SINGLE_PROGRAM  0x504403
+#define SB_PROGRAM_ACK              0x50444752
 /* Apple libsandbox: extension issue, args { class, 0, path, flags, token buffer, pid, pid version } */
 #define SB_CALL_EXTENSION_ISSUE 5
 // extension consume: args { token, token length incl. NUL, int64 *handle }, handle written back
@@ -53,6 +59,7 @@
 #define SB_PROFILE_VERSION_EXEC_MODE 11
 #define SB_PROFILE_VERSION_PROC_INFO 12
 #define SB_PROFILE_VERSION_SIGNAL_OTHERS 13
+#define SB_PROFILE_VERSION_PROGRAM 14
 #define SB_PROFILE_MAX_SIZE   (4 * 1024 * 1024)
 
 /* Operations a rule covers. */
@@ -149,6 +156,8 @@
 #define SB_FILTER_SYSCTL_PREFIX  24
 #define SB_FILTER_MACH_GLOBAL_PREFIX 25 /* version 9, literal bytes of a global service name */
 #define SB_FILTER_SIGNAL_OTHERS 26 /* version 13, deny signals to non-self targets */
+#define SB_FILTER_PROGRAM 27 /* version 14, per-install executable descriptor */
+#define SB_PROGRAM_OPS (SB_OP_FILE_READ_ALL | SB_OP_PROCESS_EXEC)
 
 /*
  * sb_rule.flags, version 6. A rule with SB_RULE_AND is a conjunct of the rule
@@ -188,6 +197,12 @@ struct sb_rule {
 struct sb_set_profile_args {
 	uint64_t profile;
 	uint64_t size;
+};
+
+struct sb_set_program_args {
+	struct sb_set_profile_args profile;
+	int32_t fd;
+	uint32_t ack;
 };
 
 #endif /* PUREDARWIN_SANDBOX_PROFILE_H */

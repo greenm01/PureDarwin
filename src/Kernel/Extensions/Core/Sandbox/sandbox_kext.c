@@ -51,7 +51,18 @@ extern int vfs_getattr(mount_t mp, struct vfs_attr *vfa, vfs_context_t ctx);
 kern_return_t sandbox_kext_start(kmod_info_t *ki, void *data);
 kern_return_t sandbox_kext_stop(kmod_info_t *ki, void *data);
 
+/* Only compare the saved identity with a live vnode held by the hook. */
+struct sb_program {
+	uintptr_t identity;
+	uint32_t vid;
+	uint32_t active;
+	char path[MAXPATHLEN];
+};
+
 struct sb_kprofile {
+	struct sb_program *program;
+	bool has_program;
+	bool single_process;
 	SInt32 refs;
 	uint32_t version;
 	uint32_t default_action;
@@ -71,6 +82,7 @@ enum sb_context { SB_CTX_PATH, SB_CTX_UNIX, SB_CTX_INET };
 /* what one check is about */
 struct sb_subject {
 	enum sb_context ctx;
+	vnode_t vnode;
 	const char *path;
 	size_t length;
 	bool loopback;
@@ -103,13 +115,16 @@ static int sb_log_lookups;
 static void
 sb_profile_retain(struct sb_kprofile *kp)
 {
-	OSIncrementAtomic(&kp->refs);
+	__atomic_add_fetch(&kp->refs, 1, __ATOMIC_RELAXED);
 }
 
 static void
 sb_profile_release(struct sb_kprofile *kp)
 {
-	if (OSDecrementAtomic(&kp->refs) == 0) {
+	if (__atomic_sub_fetch(&kp->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+		if (kp->program != NULL) {
+			IOFree(kp->program, sizeof(*kp->program));
+		}
 		IOFree(kp, kp->alloc_size);
 	}
 }
@@ -259,7 +274,8 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 	    header->version != SB_PROFILE_VERSION_TASK_PORTS &&
 	    header->version != SB_PROFILE_VERSION_EXEC_MODE &&
 	    header->version != SB_PROFILE_VERSION_PROC_INFO &&
-	    header->version != SB_PROFILE_VERSION_SIGNAL_OTHERS) ||
+	    header->version != SB_PROFILE_VERSION_SIGNAL_OTHERS &&
+	    header->version != SB_PROFILE_VERSION_PROGRAM) ||
 	    header->default_action > SB_ACTION_DENY) {
 		goto fail;
 	}
@@ -282,6 +298,15 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 		bool xpc = r->filter == SB_FILTER_XPC_SERVICE_NAME || r->filter == SB_FILTER_XPC_SERVICE_REGEX;
 		bool global_prefix = r->filter == SB_FILTER_MACH_GLOBAL_PREFIX;
 
+		if (r->filter == SB_FILTER_PROGRAM) {
+			if (kp->version < SB_PROFILE_VERSION_PROGRAM || kp->has_program ||
+			    r->ops != SB_PROGRAM_OPS || r->action != SB_ACTION_ALLOW || chain != 0 ||
+			    r->flags != 0 || r->str_offset != 0 || r->str_length != 0) {
+				goto fail;
+			}
+			kp->has_program = true;
+			continue;
+		}
 		if (r->filter == SB_FILTER_SIGNAL_OTHERS) {
 			if (kp->version < SB_PROFILE_VERSION_SIGNAL_OTHERS || r->ops != SB_OP_SIGNAL ||
 			    r->action != SB_ACTION_DENY || r->flags != 0 || chain != 0 ||
@@ -625,6 +650,12 @@ static int
 sb_filter_value(const struct sb_kprofile *kp, const struct sb_rule *r, const struct sb_subject *sj, bool fold)
 {
 	switch (r->filter) {
+	case SB_FILTER_PROGRAM: {
+		const struct sb_program *g = kp->program;
+		return g != NULL && sj->ctx == SB_CTX_PATH && sj->vnode != NULL &&
+		    (uintptr_t)sj->vnode == g->identity && vnode_vid(sj->vnode) == g->vid &&
+		    strcmp(sj->path, g->path) == 0 && __atomic_load_n(&g->active, __ATOMIC_ACQUIRE);
+	}
 	case SB_FILTER_VNODE_TYPE:
 		if (sj->ctx != SB_CTX_PATH || sj->vtype < 0) {
 			return -1;
@@ -756,9 +787,10 @@ sb_decide_inet(kauth_cred_t cred, uint32_t op, bool loopback, int protocol, in_p
 }
 
 static int
-sb_decide_ops(kauth_cred_t cred, uint32_t ops, const char *path, size_t length, int vtype)
+sb_decide_ops(kauth_cred_t cred, uint32_t ops, const char *path, size_t length, vnode_t vp)
 {
-	struct sb_subject sj = { .ctx = SB_CTX_PATH, .path = path, .length = length, .vtype = vtype };
+	struct sb_subject sj = { .ctx = SB_CTX_PATH, .path = path, .length = length, .vnode = vp,
+	    .vtype = vp != NULL ? (int)vnode_vtype(vp) : -1 };
 
 	for (uint32_t bit = 1; bit <= SB_OP_SYSTEM_FCNTL; bit <<= 1) {
 		if ((ops & bit) != 0) {
@@ -902,7 +934,7 @@ sb_check_vnode(kauth_cred_t cred, struct vnode *vp, uint32_t ops)
 	if (sb_check_alias(cred, vp, path, (size_t)length - 1) != 0) {
 		return EPERM;
 	}
-	return sb_decide_ops(cred, ops, path, (size_t)length - 1, vp != NULL ? (int)vnode_vtype(vp) : -1);
+	return sb_decide_ops(cred, ops, path, (size_t)length - 1, vp);
 }
 
 static int
@@ -936,7 +968,7 @@ sb_check_name(kauth_cred_t cred, struct vnode *dvp, struct componentname *cnp, u
 	if (sb_check_alias(cred, dvp, path, used) != 0) {
 		return EPERM;
 	}
-	return sb_decide_ops(cred, ops, path, used, -1);
+	return sb_decide_ops(cred, ops, path, used, NULL);
 }
 
 /* the protocol through the socket KPI: SOCK_PROTO is private to xnu and missing from the kext headers */
@@ -1249,7 +1281,7 @@ sb_named_op_denied(kauth_cred_t cred, const char *op, const char *path, size_t p
 	if (op != NULL && path != NULL) {
 		for (size_t i = 0; i < sizeof(sb_check_file_ops) / sizeof(sb_check_file_ops[0]); i++) {
 			if (strcmp(op, sb_check_file_ops[i].name) == 0) {
-				return sb_decide_ops(cred, sb_check_file_ops[i].ops, path, path_len, -1) != 0;
+				return sb_decide_ops(cred, sb_check_file_ops[i].ops, path, path_len, NULL) != 0;
 			}
 		}
 	}
@@ -1376,10 +1408,85 @@ sb_apple_check(struct proc *p, user_addr_t arg)
 	return copyout(&answer, w[0], sizeof(answer));
 }
 
+/* No authority is serialized in a compiled profile. Bind before publishing the credential. */
+static int
+sb_bind_program(struct sb_kprofile *kp, int fd)
+{
+	vnode_t vp;
+	int error;
+
+	if (!kp->has_program || fd < 0) {
+		return EINVAL;
+	}
+	error = vnode_getfromfd(vfs_context_current(), fd, &vp);
+	if (error != 0) {
+		return error;
+	}
+	if (vnode_vtype(vp) != VREG || !sb_mount_case_sensitive(vnode_mount(vp))) {
+		vnode_put(vp);
+		return EINVAL;
+	}
+	struct sb_program *g = IOMallocZero(sizeof(*g));
+	if (g == NULL) {
+		vnode_put(vp);
+		return ENOMEM;
+	}
+	int len = sizeof(g->path);
+	error = vn_getpath(vp, g->path, &len);
+	if (error == 0 && len > 1 && g->path[0] == '/') {
+		g->identity = (uintptr_t)vp;
+		g->vid = vnode_vid(vp);
+		g->active = 1;
+		kp->program = g;
+	} else {
+		IOFree(g, sizeof(*g));
+		error = EINVAL;
+	}
+	vnode_put(vp);
+	return error;
+}
+
+static int
+sb_retire_program(struct proc *p, user_addr_t arg)
+{
+	kauth_cred_t cred = kauth_cred_proc_ref(p);
+	const struct sb_kprofile *kp = sb_cred_profile(cred);
+	uint32_t ack = SB_PROGRAM_ACK;
+	bool retired = kp != NULL && kp->program != NULL &&
+	    __atomic_exchange_n(&kp->program->active, 0, __ATOMIC_ACQ_REL);
+	kauth_cred_unref(&cred);
+	return retired ? copyout(&ack, arg, sizeof(ack)) : ENOENT;
+}
+
+/* Serialize the final membership check with publication of either kind of profile. */
+static int
+sb_install_profile(struct proc *p, struct sb_kprofile *kp)
+{
+	lck_mtx_lock(sb_apply_lock);
+	kauth_cred_t cred = kauth_cred_proc_ref(p);
+	bool sandboxed = sb_cred_profile(cred) != NULL;
+	kauth_cred_unref(&cred);
+	if (!sandboxed) {
+		sb_pending = kp;
+		kauth_proc_label_update(p, SB_MARKER);
+		sb_pending = NULL;
+	}
+	lck_mtx_unlock(sb_apply_lock);
+	if (sandboxed) {
+		return kp == &sb_apple_profile ? 0 : EPERM;
+	}
+	cred = kauth_cred_proc_ref(p);
+	bool installed = sb_cred_profile(cred) == kp;
+	kauth_cred_unref(&cred);
+	return installed ? 0 : EPERM;
+}
+
 static int
 sb_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
 	struct sb_set_profile_args args;
+	struct sb_set_program_args program;
+	bool bind = call == SB_CALL_SET_PROGRAM_PROFILE || call == SB_CALL_SET_SINGLE_PROGRAM;
 	struct sb_kprofile *kp;
 	kauth_cred_t cred;
 	bool sandboxed;
@@ -1395,7 +1502,10 @@ sb_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	// success with an untouched buffer reads as an empty container path
 	if (call == SB_CALL_CONTAINER)
 		return ENOENT;
-	if (call != SB_CALL_SET_PROFILE) {
+	if (call == SB_CALL_RETIRE_PROGRAM) {
+		return sb_retire_program(p, arg);
+	}
+	if (call != SB_CALL_SET_PROFILE && !bind) {
 		// the other calls have nothing to enforce here. Logged with their argument block:
 		// a caller that expects data back gets success and an untouched buffer
 		uint64_t w[8] = { 0 };
@@ -1408,8 +1518,12 @@ sb_policy_syscall(struct proc *p, int call, user_addr_t arg)
 		    call, (unsigned long long)arg, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
 		return 0;
 	}
-	error = copyin(arg, &args, sizeof(args));
-	if (error != 0) {
+	if (bind) {
+		if (copyin(arg, &program, sizeof(program)) != 0) {
+			return EFAULT;
+		}
+		args = program.profile;
+	} else if ((error = copyin(arg, &args, sizeof(args))) != 0) {
 		return error;
 	}
 	cred = kauth_cred_proc_ref(p);
@@ -1418,19 +1532,12 @@ sb_policy_syscall(struct proc *p, int call, user_addr_t arg)
 
 	// profiles in another format (Apple's compiled ones) are not enforced, the process is only
 	// marked sandboxed so sandbox_check() answers the way libxpc and friends expect
-	{
+	if (call == SB_CALL_SET_PROFILE) {
 		uint32_t magic = 0;
 
 		if (copyin((user_addr_t)args.profile, &magic, sizeof(magic)) == 0 &&
 		    magic != SB_PROFILE_MAGIC) {
-			if (sandboxed)
-				return 0;
-			lck_mtx_lock(sb_apply_lock);
-			sb_pending = &sb_apple_profile;
-			kauth_proc_label_update(p, SB_MARKER);
-			sb_pending = NULL;
-			lck_mtx_unlock(sb_apply_lock);
-			return 0;
+			return sb_install_profile(p, &sb_apple_profile);
 		}
 	}
 
@@ -1443,12 +1550,20 @@ sb_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	if (error != 0) {
 		return error;
 	}
-	lck_mtx_lock(sb_apply_lock);
-	sb_pending = kp;
-	kauth_proc_label_update(p, SB_MARKER);
-	sb_pending = NULL;
-	lck_mtx_unlock(sb_apply_lock);
+	if (bind && (error = sb_bind_program(kp, program.fd)) != 0) {
+		sb_profile_release(kp);
+		return error;
+	}
+	kp->single_process = call == SB_CALL_SET_SINGLE_PROGRAM;
+	error = sb_install_profile(p, kp);
 	sb_profile_release(kp);
+	if (error != 0) {
+		return error;
+	}
+	if (bind) {
+		program.ack = SB_PROGRAM_ACK;
+		return copyout(&program, arg, sizeof(program));
+	}
 	return 0;
 }
 
@@ -1733,6 +1848,15 @@ static int
 sb_proc_check_get_cs_info(kauth_cred_t cred, struct proc *target, unsigned int op)
 {
 	return sb_process_info(cred, target, false);
+}
+
+/* Retiring the program removes access. It must never restore process creation. */
+static int
+sb_proc_check_fork(kauth_cred_t cred, struct proc *p)
+{
+	const struct sb_kprofile *kp = sb_cred_profile(cred);
+
+	return kp != NULL && kp->single_process ? EPERM : 0;
 }
 
 static int
@@ -2128,6 +2252,7 @@ static struct mac_policy_ops sb_ops = {
 	.mpo_cred_label_destroy = sb_cred_label_destroy,
 	.mpo_cred_label_update = sb_cred_label_update,
 	.mpo_policy_syscall = sb_policy_syscall,
+	.mpo_proc_check_fork = sb_proc_check_fork,
 	.mpo_proc_check_signal = sb_proc_check_signal,
 	.mpo_proc_check_proc_info = sb_proc_check_proc_info,
 	.mpo_proc_check_get_cs_info = sb_proc_check_get_cs_info,

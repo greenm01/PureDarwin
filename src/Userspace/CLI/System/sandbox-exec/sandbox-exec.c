@@ -5,13 +5,16 @@
  *
  * SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
  *
- * sandbox-exec [-t] [-f profile-file] [-n profile-name] [-p profile-string] [-D key=value ...] [--]
+ * sandbox-exec [-G] [-t] [-f profile-file] [-n profile-name] [-p profile-string] [-D key=value ...] [--]
  *     command [arguments ...]
  *
  * Like macOS's sandbox-exec, the command runs in the caller's session, on its terminal. -t is a
  * PureDarwin addition: the command is detached from the terminal first (a new session, and
  * stdin, stdout and stderr that are terminals become /dev/null), so it has no terminal to read
  * or take over at all. Under any profile the kernel refuses TIOCSTI, TIOCSPGRP and TIOCSCTTY.
+ *
+ * -G binds the absolute command to a strict program extension at installation.
+ * The descriptor is close-on-exec and the profile itself contains no grant.
  *
  * The profile is compiled in strict mode (see sbpl.h): anything in it Sandbox.kext could not
  * enforce is an error, and so is a kernel that does not take the profile. In every failure the
@@ -60,7 +63,7 @@ static const struct {
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: sandbox-exec [-t] [-f profile-file] [-n profile-name] [-p profile-string] "
+	fprintf(stderr, "usage: sandbox-exec [-G] [-t] [-f profile-file] [-n profile-name] [-p profile-string] "
 	    "[-D key=value ...] command [arguments ...]\n");
 	exit(EXIT_USAGE);
 }
@@ -165,10 +168,13 @@ main(int argc, char *argv[])
 	void *blob;
 	size_t size;
 	int ch, sources = 0;
-	int detach = 0;
+	int detach = 0, grant = 0;
 
-	while ((ch = getopt(argc, argv, "+tf:n:p:D:")) != -1) {
+	while ((ch = getopt(argc, argv, "+Gtf:n:p:D:")) != -1) {
 		switch (ch) {
+		case 'G':
+			grant = 1;
+			break;
 		case 't':
 			detach = 1;
 			break;
@@ -242,7 +248,24 @@ main(int argc, char *argv[])
 
 	args.profile = (uint64_t)(uintptr_t)blob;
 	args.size = size;
-	if (__mac_syscall(SB_POLICY_NAME, SB_CALL_SET_PROFILE, &args) != 0) {
+	int rc;
+	if (grant) {
+		if (argv[0][0] != '/') {
+			die("%s", "-G requires an absolute command");
+		}
+		int fd = open(argv[0], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+		if (fd < 0) {
+			die("opening the program failed: %s", strerror(errno));
+		}
+		struct sb_set_program_args bind = { .profile = args, .fd = fd };
+		rc = __mac_syscall(SB_POLICY_NAME, SB_CALL_SET_PROGRAM_PROFILE, &bind);
+		if (rc == 0 && bind.ack != SB_PROGRAM_ACK) {
+			die("%s", "the kernel did not acknowledge the program grant");
+		}
+	} else {
+		rc = __mac_syscall(SB_POLICY_NAME, SB_CALL_SET_PROFILE, &args);
+	}
+	if (rc != 0) {
 		int saved = errno;
 
 		if (saved == ENOPOLICY || saved == ENOSYS) {
