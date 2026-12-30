@@ -24,7 +24,7 @@ int sbpl_compile(const char *source, const char *const parameters[], const char 
     void **profile, size_t *size, char **error);
 
 /*
- * SBPL_STRICT, for sandbox-exec: a version 6 profile, and a compile error for anything in the
+ * SBPL_STRICT, for sandbox-exec: version 6 or 7, and a compile error for anything in the
  * profile the kernel cannot enforce in a way that would allow more than the profile says
  * (a deny of an unenforced operation, a deny narrowed by an unchecked filter, an allow
  * narrowed by one that cannot be dropped). Allows the kernel cannot match are dropped.

@@ -14,6 +14,7 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/proc_private.h>
+#include <sys/proc_info_private.h>
 #include <sys/kauth.h>
 #include <sys/vnode.h>
 #include <sys/fcntl.h>
@@ -39,6 +40,7 @@
 #include <pexpert/pexpert.h>
 
 #include "sandbox_profile.h"
+#include "pidinfo.h"
 
 extern struct label *mac_cred_label(kauth_cred_t cred);
 extern int kauth_proc_label_update(struct proc *p, struct label *label);
@@ -147,12 +149,15 @@ sb_rule_check_strict(const struct sb_kprofile *kp, uint32_t i, uint32_t *chain)
 	const uint32_t chainable = SB_OP_FILE_ALL | SB_OP_PROCESS_EXEC | SB_OP_NETWORK_ALL | SB_OP_EXPLICIT_ONLY |
 	    SB_OP_SYSTEM_SOCKET;
 
+	if ((r->ops & SB_OP_PIDINFO) != 0 && !sb_pidinfo_rule_valid(kp->version, r)) {
+		return EINVAL;
+	}
 	if (kp->version < SB_PROFILE_VERSION_STRICT) {
 		return (r->flags != 0 ||
 		    (r->ops & (SB_OP_EXPLICIT_ONLY | SB_OP_MACH_REGISTER | SB_OP_SYSTEM_SOCKET)) != 0) ? EINVAL : 0;
 	}
 	if ((r->ops & ~(SB_OP_ALL | SB_OP_IOKIT_OPEN | SB_OP_EXPLICIT_ONLY | SB_OP_MACH_REGISTER |
-	    SB_OP_SYSTEM_SOCKET)) != 0) {
+	    SB_OP_SYSTEM_SOCKET | SB_OP_PIDINFO)) != 0) {
 		return EINVAL;
 	}
 	// system-socket rules stand alone and take only the domain filter, the socket hook has no path
@@ -241,7 +246,7 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 	if (header->magic != SB_PROFILE_MAGIC ||
 	    (header->version != SB_PROFILE_VERSION && header->version != SB_PROFILE_VERSION_SIGNAL &&
 	    header->version != SB_PROFILE_VERSION_MACH && header->version != SB_PROFILE_VERSION_TRANSPORT &&
-	    header->version != SB_PROFILE_VERSION_STRICT) ||
+	    header->version != SB_PROFILE_VERSION_STRICT && header->version != SB_PROFILE_VERSION_PIDINFO) ||
 	    header->default_action > SB_ACTION_DENY) {
 		goto fail;
 	}
@@ -288,7 +293,7 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 			goto fail;
 		}
 		if (r->filter == SB_FILTER_SIGNAL_SELF || r->filter == SB_FILTER_SIGNAL_SAME_SANDBOX) {
-			if (kp->version < SB_PROFILE_VERSION_SIGNAL || r->ops != SB_OP_SIGNAL) {
+			if (kp->version < SB_PROFILE_VERSION_SIGNAL || (r->ops != SB_OP_SIGNAL && r->ops != SB_OP_PIDINFO)) {
 				goto fail;
 			}
 			continue;
@@ -1617,6 +1622,26 @@ sb_socket_check_bind(kauth_cred_t cred, socket_t so, struct label *socklabel,
 }
 
 static int
+sb_proc_check_proc_info(kauth_cred_t cred, struct proc *target, int callnum, int flavor)
+{
+	const struct sb_kprofile *kp = sb_cred_profile(cred);
+
+	if (callnum != PROC_INFO_CALL_PIDINFO || kp == NULL || kp->version < SB_PROFILE_VERSION_PIDINFO) {
+		return 0;
+	}
+	if (target == NULL) {
+		return ESRCH;
+	}
+	/* XNU passes a referenced target. Compare profile identity, never the PID or the profile bytes. */
+	kauth_cred_t target_cred = kauth_cred_proc_ref(target);
+	bool same_sandbox = sb_cred_profile(target_cred) == kp;
+	kauth_cred_unref(&target_cred);
+
+	return sb_pidinfo_allowed(kp->rules, kp->rule_count, kp->default_action,
+	    target == current_proc(), same_sandbox) ? 0 : EPERM;
+}
+
+static int
 sb_proc_check_signal(kauth_cred_t cred, proc_ident_t instigator,
     proc_ident_t target, int signum)
 {
@@ -1986,6 +2011,7 @@ static struct mac_policy_ops sb_ops = {
 	.mpo_cred_label_update = sb_cred_label_update,
 	.mpo_policy_syscall = sb_policy_syscall,
 	.mpo_proc_check_signal = sb_proc_check_signal,
+	.mpo_proc_check_proc_info = sb_proc_check_proc_info,
 	.mpo_socket_check_bind = sb_socket_check_bind,
 	.mpo_socket_check_connect = sb_socket_check_connect,
 	.mpo_vnode_check_access = sb_vnode_check_access,

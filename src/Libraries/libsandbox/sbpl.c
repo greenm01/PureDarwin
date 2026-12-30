@@ -71,6 +71,7 @@ struct compiler {
 	int line;
 	bool failed;
 	bool has_signal;
+	bool has_pidinfo;
 	bool has_mach_lookup;
 	bool has_transport;
 	bool supports_iokit_open;
@@ -141,8 +142,10 @@ static const struct operation operations[] = {
 	{ "network-bind", SB_OP_NETWORK_INBOUND },
 };
 
-/* Strict profiles enforce these too, version 6 has ops for them; other profiles leave them unenforced. */
+/* Operations with additional enforcement in strict profiles. */
 static const struct operation strict_operations[] = {
+	{ "default", SB_OP_ALL | SB_OP_IOKIT_OPEN | SB_OP_PIDINFO },
+	{ "process-info-pidinfo", SB_OP_PIDINFO },
 	{ "file-ioctl", SB_OP_FILE_IOCTL },
 	{ "system-fcntl", SB_OP_SYSTEM_FCNTL },
 	// launchd asks the kernel about these (global-name and local-name filters)
@@ -1921,6 +1924,28 @@ compile_filter_strict(struct compiler *c, const struct node *f, uint32_t ops, ui
 }
 
 static void
+compile_target(struct compiler *c, const struct node *f, uint32_t op, uint8_t action)
+{
+	const char *what = op == SB_OP_SIGNAL ? "signal" : "process-info-pidinfo";
+	uint8_t filter;
+
+	if (strcmp(f->items[0]->text, "target") != 0 || f->count != 2 || f->items[1]->type != NODE_SYMBOL) {
+		fail(c, f->line, "%s target expects self or same-sandbox", what);
+		return;
+	}
+	const char *target = f->items[1]->text;
+	if (strcmp(target, "self") == 0) {
+		filter = SB_FILTER_SIGNAL_SELF;
+	} else if (strcmp(target, "same-sandbox") == 0) {
+		filter = SB_FILTER_SIGNAL_SAME_SANDBOX;
+	} else {
+		fail(c, f->line, "unsupported %s target '%s'", what, target);
+		return;
+	}
+	emit_rule(c, f->line, op, action, filter, NULL);
+}
+
+static void
 compile_filter(struct compiler *c, const struct node *f, uint32_t ops, uint8_t action, unsigned depth)
 {
 	const char *name;
@@ -1945,9 +1970,13 @@ compile_filter(struct compiler *c, const struct node *f, uint32_t ops, uint8_t a
 	}
 	name = f->items[0]->text;
 
-	// Filtered default rules do not match signals or Mach service lookups.
+	// Filtered default rules do not match process targets or Mach service lookups.
 	if ((ops & SB_OP_ALL) == SB_OP_ALL) {
-		ops &= ~(SB_OP_SIGNAL | SB_OP_MACH_LOOKUP | SB_OP_IOKIT_OPEN);
+		ops &= ~(SB_OP_SIGNAL | SB_OP_MACH_LOOKUP | SB_OP_IOKIT_OPEN | SB_OP_PIDINFO);
+	}
+	if (ops == SB_OP_PIDINFO) {
+		compile_target(c, f, ops, action);
+		return;
 	}
 	if (c->strict && !(ops & (SB_OP_MACH_LOOKUP | SB_OP_MACH_REGISTER)) && compile_filter_strict(c, f, ops, action, depth)) {
 		return;
@@ -2057,20 +2086,7 @@ compile_filter(struct compiler *c, const struct node *f, uint32_t ops, uint8_t a
 		return;
 	}
 	if (strcmp(name, "target") == 0 && (ops & SB_OP_SIGNAL) != 0) {
-		if (f->count != 2 || f->items[1]->type != NODE_SYMBOL) {
-			fail(c, f->line, "signal target expects self or same-sandbox");
-			return;
-		}
-		const char *target = f->items[1]->text;
-		if (strcmp(target, "self") == 0) {
-			filter = SB_FILTER_SIGNAL_SELF;
-		} else if (strcmp(target, "same-sandbox") == 0) {
-			filter = SB_FILTER_SIGNAL_SAME_SANDBOX;
-		} else {
-			fail(c, f->line, "unsupported signal target '%s'", target);
-			return;
-		}
-		emit_rule(c, f->line, SB_OP_SIGNAL, action, filter, NULL);
+		compile_target(c, f, SB_OP_SIGNAL, action);
 		return;
 	}
 	if ((ops & SB_OP_SIGNAL) != 0) {
@@ -2341,7 +2357,7 @@ static void
 compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 {
 	uint32_t ops = 0;
-	bool had_operation = false, had_filter = false, mach_lookup = false;
+	bool had_operation = false, had_filter = false, mach_lookup = false, pidinfo = false;
 	size_t i = 1;
 
 	for (; i < form->count && form->items[i]->type == NODE_SYMBOL; i++) {
@@ -2380,7 +2396,10 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 			bits &= ~SB_OP_IOKIT_OPEN;
 		if (bits == SB_OP_IOKIT_OPEN)
 			c->has_iokit_open = true;
-		if (bits == SB_OP_SIGNAL) {
+		if (bits == SB_OP_PIDINFO) {
+			pidinfo = true;
+			c->has_pidinfo = true;
+		} else if (bits == SB_OP_SIGNAL) {
 			c->has_signal = true;
 		} else if (bits == SB_OP_MACH_LOOKUP) {
 			c->has_mach_lookup = true;
@@ -2390,6 +2409,10 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 		if (strncmp(form->items[i]->text, "mach-lookup", 11) == 0 || strcmp(form->items[i]->text, "mach*") == 0) {
 			mach_lookup = true;
 		}
+	}
+	if (pidinfo && ops != SB_OP_PIDINFO) {
+		fail(c, form->line, "process-info-pidinfo must stand alone");
+		return;
 	}
 	if (!had_operation) {
 		fail(c, form->line, "%s needs an operation", form->items[0]->text);
@@ -3074,6 +3097,9 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		if (c.strict) {
 			supported_ops = SB_OP_ALL | SB_OP_EXPLICIT_ONLY | SB_OP_MACH_REGISTER | SB_OP_SYSTEM_SOCKET;
 		}
+		if (c.has_pidinfo) {
+			supported_ops |= SB_OP_PIDINFO;
+		}
 		if (c.has_iokit_open)
 			supported_ops |= SB_OP_IOKIT_OPEN;
 		for (size_t i = 0; i < c.rule_count; i++) {
@@ -3082,7 +3108,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.strict ? SB_PROFILE_VERSION_STRICT : c.has_iokit_open ? SB_PROFILE_VERSION_IOKIT_OPEN :
+			.version = c.has_pidinfo ? SB_PROFILE_VERSION_PIDINFO :
+			    c.strict ? SB_PROFILE_VERSION_STRICT : c.has_iokit_open ? SB_PROFILE_VERSION_IOKIT_OPEN :
 			    (c.has_transport ? SB_PROFILE_VERSION_TRANSPORT :
 			    (c.has_mach_lookup ? SB_PROFILE_VERSION_MACH :
 			    (c.has_signal ? SB_PROFILE_VERSION_SIGNAL : SB_PROFILE_VERSION))),

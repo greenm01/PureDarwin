@@ -44,6 +44,8 @@
  * the default action covers signals and Mach lookups whether or not a rule names them.
  */
 #define SB_PROFILE_VERSION_STRICT 6
+/* Strict profiles that explicitly request process-info-pidinfo need the proc_info hook. */
+#define SB_PROFILE_VERSION_PIDINFO 7
 #define SB_PROFILE_MAX_SIZE   (4 * 1024 * 1024)
 
 /* Operations a rule covers. */
@@ -72,6 +74,7 @@
  */
 #define SB_OP_MACH_REGISTER       0x8000
 #define SB_OP_SYSTEM_SOCKET       0x10000
+#define SB_OP_PIDINFO             0x20000 /* version 7, PROC_INFO_CALL_PIDINFO only */
 
 #define SB_OP_FILE_READ_ALL   (SB_OP_FILE_READ_DATA | SB_OP_FILE_READ_METADATA)
 #define SB_OP_FILE_WRITE_ALL  (SB_OP_FILE_WRITE_DATA | SB_OP_FILE_WRITE_CREATE | \
@@ -89,6 +92,7 @@
 #define SB_FILTER_IP           4 /* any AF_INET or AF_INET6 address */
 #define SB_FILTER_IP_LOCALHOST 5 /* a loopback address */
 #define SB_FILTER_UNIX_LITERAL 6 /* AF_UNIX socket path is exactly the string */
+/* Version 7 uses these two target selectors for pidinfo too. */
 #define SB_FILTER_SIGNAL_SELF         7 /* version 2 */
 #define SB_FILTER_SIGNAL_SAME_SANDBOX 8 /* version 2 */
 #define SB_FILTER_MACH_GLOBAL_NAME    9 /* version 3 */
