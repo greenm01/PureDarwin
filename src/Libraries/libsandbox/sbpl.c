@@ -76,6 +76,7 @@ struct compiler {
 	bool has_mach_lookup;
 	bool has_mach_prefix;
 	bool has_task_ports;
+	bool has_exec_mode;
 	bool has_transport;
 	bool supports_iokit_open;
 	bool has_iokit_open;
@@ -1504,6 +1505,10 @@ collect_alternatives(struct compiler *c, const struct node *f, uint32_t ops, str
 		return;
 	}
 	name = f->items[0]->text;
+	if (c->strict && strcmp(name, "file-mode") == 0) {
+		fail(c, f->line, "file-mode cannot be combined with other filters");
+		return;
+	}
 	if (strcmp(name, "require-any") == 0) {
 		for (size_t i = 1; i < f->count && !c->failed; i++) {
 			collect_alternatives(c, f->items[i], ops, a, depth + 1);
@@ -1825,6 +1830,10 @@ compile_filter_strict(struct compiler *c, const struct node *f, uint32_t ops, ui
 	const char *name = f->items[0]->text;
 	bool allow = action == SB_ACTION_ALLOW;
 
+	if (strcmp(name, "file-mode") == 0) {
+		fail(c, f->line, "file-mode must stand alone in a process-exec* deny");
+		return true;
+	}
 	if (strcmp(name, "require-all") == 0 || strcmp(name, "require-not") == 0) {
 		compile_conjunction(c, f, ops, action, depth);
 		return true;
@@ -2447,6 +2456,23 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 		had_operation = true;
 		if (strncmp(form->items[i]->text, "mach-lookup", 11) == 0 || strcmp(form->items[i]->text, "mach*") == 0) {
 			mach_lookup = true;
+		}
+	}
+	if (c->strict && i < form->count) {
+		const struct node *f = form->items[i];
+		if (f->type == NODE_LIST && f->count && f->items[0]->type == NODE_SYMBOL &&
+		    strcmp(f->items[0]->text, "file-mode") == 0) {
+			if (action != SB_ACTION_DENY || ops != SB_OP_PROCESS_EXEC || i != 2 || form->count != 3 ||
+			    strcmp(form->items[1]->text, "process-exec*") != 0 || f->count != 2 ||
+			    f->items[1]->type != NODE_SYMBOL ||
+			    (strcmp(f->items[1]->text, "#o2000") && strcmp(f->items[1]->text, "#o4000"))) {
+				fail(c, f->line, "file-mode requires a process-exec* deny of #o2000 or #o4000");
+				return;
+			}
+			c->has_exec_mode = true;
+			uint32_t op = strcmp(f->items[1]->text, "#o2000") == 0 ? SB_OP_EXEC_SETGID : SB_OP_EXEC_SETUID;
+			emit_rule(c, form->line, op, action, SB_FILTER_ANY, NULL);
+			return;
 		}
 	}
 	if (ops & SB_OP_TASK_PORTS) {
@@ -3149,6 +3175,9 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		if (c.strict) {
 			supported_ops = SB_OP_ALL | SB_OP_EXPLICIT_ONLY | SB_OP_MACH_REGISTER | SB_OP_SYSTEM_SOCKET;
 		}
+		if (c.has_exec_mode) {
+			supported_ops |= SB_OP_EXEC_MODES;
+		}
 		if (c.has_task_ports) {
 			supported_ops |= SB_OP_TASK_PORTS;
 		}
@@ -3166,7 +3195,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.has_task_ports ? SB_PROFILE_VERSION_TASK_PORTS :
+			.version = c.has_exec_mode ? SB_PROFILE_VERSION_EXEC_MODE :
+			    c.has_task_ports ? SB_PROFILE_VERSION_TASK_PORTS :
 			    c.has_mach_prefix ? SB_PROFILE_VERSION_MACH_PREFIX :
 			    c.has_sysctl_read ? SB_PROFILE_VERSION_SYSCTL :
 			    c.has_pidinfo ? SB_PROFILE_VERSION_PIDINFO :

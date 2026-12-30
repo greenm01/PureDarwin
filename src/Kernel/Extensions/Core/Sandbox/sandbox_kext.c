@@ -42,6 +42,7 @@
 #include "sandbox_profile.h"
 #include "pidinfo.h"
 #include "sysctl_read.h"
+#include "exec_mode.h"
 
 extern struct label *mac_cred_label(kauth_cred_t cred);
 extern int kauth_proc_label_update(struct proc *p, struct label *label);
@@ -57,6 +58,7 @@ struct sb_kprofile {
 	uint32_t rule_count;
 	uint32_t strings_size;
 	uint32_t denied_task_ports;
+	uint32_t denied_exec_modes;
 	vm_size_t alloc_size;
 	const struct sb_rule *rules;
 	const char *strings;
@@ -253,7 +255,8 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 	    header->version != SB_PROFILE_VERSION_MACH && header->version != SB_PROFILE_VERSION_TRANSPORT &&
 	    header->version != SB_PROFILE_VERSION_STRICT && header->version != SB_PROFILE_VERSION_PIDINFO &&
 	    header->version != SB_PROFILE_VERSION_SYSCTL && header->version != SB_PROFILE_VERSION_MACH_PREFIX &&
-	    header->version != SB_PROFILE_VERSION_TASK_PORTS) ||
+	    header->version != SB_PROFILE_VERSION_TASK_PORTS &&
+	    header->version != SB_PROFILE_VERSION_EXEC_MODE) ||
 	    header->default_action > SB_ACTION_DENY) {
 		goto fail;
 	}
@@ -276,6 +279,13 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 		bool xpc = r->filter == SB_FILTER_XPC_SERVICE_NAME || r->filter == SB_FILTER_XPC_SERVICE_REGEX;
 		bool global_prefix = r->filter == SB_FILTER_MACH_GLOBAL_PREFIX;
 
+		if ((r->ops & SB_OP_EXEC_MODES) != 0) {
+			if (chain != 0 || !sb_exec_mode_rule_valid(kp->version, r)) {
+				goto fail;
+			}
+			kp->denied_exec_modes |= r->ops;
+			continue;
+		}
 		if ((r->ops & SB_OP_TASK_PORTS) != 0) {
 			if (kp->version < SB_PROFILE_VERSION_TASK_PORTS || (r->ops & ~SB_OP_TASK_PORTS) != 0 ||
 			    r->action != SB_ACTION_DENY || r->filter != SB_FILTER_ANY || r->flags != 0 || chain != 0) {
@@ -1568,15 +1578,18 @@ sb_vnode_check_setacl(kauth_cred_t cred, struct vnode *vp, struct label *label,
  * without the bits. Unreadable attributes count as set-id.
  */
 static bool
-sb_vnode_setid(struct vnode *vp)
+sb_vnode_setid(struct vnode *vp, uint32_t denied, bool executable)
 {
 	struct vnode_attr va;
-	vfs_context_t ctx = vfs_context_create(NULL);
+	uint32_t mask = sb_exec_mode_mask(denied, executable && !(vfs_flags(vnode_mount(vp)) & MNT_NOSUID));
 	int error;
 
-	if ((vfs_flags(vnode_mount(vp)) & MNT_NOSUID) != 0) {
-		vfs_context_rele(ctx);
+	if (mask == 0) {
 		return false;
+	}
+	vfs_context_t ctx = vfs_context_create(NULL);
+	if (ctx == NULL) {
+		return true;
 	}
 	VATTR_INIT(&va);
 	VATTR_WANTED(&va, va_mode);
@@ -1585,7 +1598,7 @@ sb_vnode_setid(struct vnode *vp)
 	if (error != 0 || !VATTR_IS_SUPPORTED(&va, va_mode)) {
 		return true;
 	}
-	return (va.va_mode & (S_ISUID | S_ISGID)) != 0;
+	return (va.va_mode & mask) != 0;
 }
 
 static int
@@ -1598,7 +1611,10 @@ sb_vnode_check_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptvp,
 	if (error == 0 && scriptvp != NULL) {
 		error = sb_check_vnode(cred, scriptvp, SB_OP_PROCESS_EXEC);
 	}
-	if (error == 0 && sb_cred_enforced(cred) && sb_vnode_setid(vp)) {
+	const struct sb_kprofile *kp = sb_cred_profile(cred);
+	if (error == 0 && kp != NULL && kp != &sb_apple_profile &&
+	    (sb_vnode_setid(vp, kp->denied_exec_modes, true) ||
+	    (scriptvp != NULL && sb_vnode_setid(scriptvp, kp->denied_exec_modes, false)))) {
 		error = sb_deny_if_enforced(cred, "set-id exec");
 	}
 	return error;
