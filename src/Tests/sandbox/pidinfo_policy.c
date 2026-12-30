@@ -64,7 +64,7 @@ main(void)
 	check(BASE "(deny process-info-pidinfo (literal \"/tmp\"))", 0, false, false, false);
 	check(BASE "(deny process-info-pidinfo signal)", 0, false, false, false);
 	check(BASE "(deny process-info*)", 0, false, false, false);
-	check(BASE DENY "(deny sysctl-read)", 0, false, false, false);
+	check(BASE DENY "(deny sysctl-write)", 0, false, false, false);
 	puts("PIDINFO policy checks passed");
 	return 0;
 }

@@ -46,6 +46,8 @@
 #define SB_PROFILE_VERSION_STRICT 6
 /* Strict profiles that explicitly request process-info-pidinfo need the proc_info hook. */
 #define SB_PROFILE_VERSION_PIDINFO 7
+/* Version 8 adds explicit sysctl-read rules to strict profiles. */
+#define SB_PROFILE_VERSION_SYSCTL 8
 #define SB_PROFILE_MAX_SIZE   (4 * 1024 * 1024)
 
 /* Operations a rule covers. */
@@ -75,6 +77,8 @@
 #define SB_OP_MACH_REGISTER       0x8000
 #define SB_OP_SYSTEM_SOCKET       0x10000
 #define SB_OP_PIDINFO             0x20000 /* version 7, PROC_INFO_CALL_PIDINFO only */
+
+#define SB_OP_SYSCTL_READ         0x40000 /* version 8 */
 
 #define SB_OP_FILE_READ_ALL   (SB_OP_FILE_READ_DATA | SB_OP_FILE_READ_METADATA)
 #define SB_OP_FILE_WRITE_ALL  (SB_OP_FILE_WRITE_DATA | SB_OP_FILE_WRITE_CREATE | \
@@ -121,6 +125,8 @@
  * Outbound checks see the remote port, inbound ones the local port.
  */
 #define SB_FILTER_PORT           22
+#define SB_FILTER_SYSCTL_NAME    23 /* version 8 */
+#define SB_FILTER_SYSCTL_PREFIX  24
 
 /*
  * sb_rule.flags, version 6. A rule with SB_RULE_AND is a conjunct of the rule

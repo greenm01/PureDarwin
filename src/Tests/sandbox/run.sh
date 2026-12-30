@@ -221,7 +221,7 @@ echo "== explicit ioctl deny"
 expect "tiocsti: $EPERM" sandbox-exec -p '(version 1)(allow default)(deny file-ioctl (ioctl-command 2147578994))' $T tiocsti
 
 echo "== fail closed"
-expect "cannot enforce a deny of 'sysctl-read'" sandbox-exec -p '(version 1)(allow default)(deny sysctl-read)' /usr/bin/true
+expect "cannot enforce a deny of 'sysctl-write'" sandbox-exec -p '(version 1)(allow default)(deny sysctl-write)' /usr/bin/true
 expect "cannot enforce a deny narrowed by (socket-domain ...)" sandbox-exec -p '(version 1)(allow default)(deny file-write* (socket-domain 2))' /usr/bin/true
 expect "already sandboxed" $SB sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
 expect "rc=71" sh -c "sandbox-exec -p '(version 1)(allow default)(deny process-fork)' /usr/bin/true; echo rc=\$?"

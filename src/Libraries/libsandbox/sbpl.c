@@ -72,6 +72,7 @@ struct compiler {
 	bool failed;
 	bool has_signal;
 	bool has_pidinfo;
+	bool has_sysctl_read;
 	bool has_mach_lookup;
 	bool has_transport;
 	bool supports_iokit_open;
@@ -144,7 +145,8 @@ static const struct operation operations[] = {
 
 /* Operations with additional enforcement in strict profiles. */
 static const struct operation strict_operations[] = {
-	{ "default", SB_OP_ALL | SB_OP_IOKIT_OPEN | SB_OP_PIDINFO },
+	{ "default", SB_OP_ALL | SB_OP_IOKIT_OPEN | SB_OP_PIDINFO | SB_OP_SYSCTL_READ },
+	{ "sysctl-read", SB_OP_SYSCTL_READ },
 	{ "process-info-pidinfo", SB_OP_PIDINFO },
 	{ "file-ioctl", SB_OP_FILE_IOCTL },
 	{ "system-fcntl", SB_OP_SYSTEM_FCNTL },
@@ -1972,7 +1974,27 @@ compile_filter(struct compiler *c, const struct node *f, uint32_t ops, uint8_t a
 
 	// Filtered default rules do not match process targets or Mach service lookups.
 	if ((ops & SB_OP_ALL) == SB_OP_ALL) {
-		ops &= ~(SB_OP_SIGNAL | SB_OP_MACH_LOOKUP | SB_OP_IOKIT_OPEN | SB_OP_PIDINFO);
+		ops &= ~(SB_OP_SIGNAL | SB_OP_MACH_LOOKUP | SB_OP_IOKIT_OPEN | SB_OP_PIDINFO | SB_OP_SYSCTL_READ);
+	}
+	if (ops == SB_OP_SYSCTL_READ) {
+		if (strcmp(name, "require-any") == 0 && f->count > 1) {
+			for (size_t i = 1; i < f->count && !c->failed; i++) {
+				compile_filter(c, f->items[i], ops, action, depth + 1);
+			}
+			return;
+		}
+		if (f->count != 2 || (strcmp(name, "sysctl-name") != 0 && strcmp(name, "sysctl-name-prefix") != 0)) {
+			fail(c, f->line, "sysctl-read expects sysctl-name or sysctl-name-prefix");
+			return;
+		}
+		struct value key = eval(c, f->items[1]);
+		if (key.kind != VALUE_STRING || key.string[0] == '\0') {
+			fail(c, f->line, "expected a nonempty sysctl name or prefix");
+			return;
+		}
+		filter = strcmp(name, "sysctl-name") == 0 ? SB_FILTER_SYSCTL_NAME : SB_FILTER_SYSCTL_PREFIX;
+		emit_rule(c, f->line, ops, action, filter, key.string);
+		return;
 	}
 	if (ops == SB_OP_PIDINFO) {
 		compile_target(c, f, ops, action);
@@ -2357,7 +2379,8 @@ static void
 compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 {
 	uint32_t ops = 0;
-	bool had_operation = false, had_filter = false, mach_lookup = false, pidinfo = false;
+	bool had_operation = false, had_filter = false, mach_lookup = false;
+	bool pidinfo = false, sysctl_read = false;
 	size_t i = 1;
 
 	for (; i < form->count && form->items[i]->type == NODE_SYMBOL; i++) {
@@ -2396,7 +2419,10 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 			bits &= ~SB_OP_IOKIT_OPEN;
 		if (bits == SB_OP_IOKIT_OPEN)
 			c->has_iokit_open = true;
-		if (bits == SB_OP_PIDINFO) {
+		if (bits == SB_OP_SYSCTL_READ) {
+			sysctl_read = true;
+			c->has_sysctl_read = true;
+		} else if (bits == SB_OP_PIDINFO) {
 			pidinfo = true;
 			c->has_pidinfo = true;
 		} else if (bits == SB_OP_SIGNAL) {
@@ -2409,6 +2435,10 @@ compile_rule(struct compiler *c, const struct node *form, uint8_t action)
 		if (strncmp(form->items[i]->text, "mach-lookup", 11) == 0 || strcmp(form->items[i]->text, "mach*") == 0) {
 			mach_lookup = true;
 		}
+	}
+	if (sysctl_read && (ops != SB_OP_SYSCTL_READ || i != 2)) {
+		fail(c, form->line, "sysctl-read must stand alone");
+		return;
 	}
 	if (pidinfo && ops != SB_OP_PIDINFO) {
 		fail(c, form->line, "process-info-pidinfo must stand alone");
@@ -3097,6 +3127,9 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		if (c.strict) {
 			supported_ops = SB_OP_ALL | SB_OP_EXPLICIT_ONLY | SB_OP_MACH_REGISTER | SB_OP_SYSTEM_SOCKET;
 		}
+		if (c.has_sysctl_read) {
+			supported_ops |= SB_OP_SYSCTL_READ;
+		}
 		if (c.has_pidinfo) {
 			supported_ops |= SB_OP_PIDINFO;
 		}
@@ -3108,7 +3141,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.has_pidinfo ? SB_PROFILE_VERSION_PIDINFO :
+			.version = c.has_sysctl_read ? SB_PROFILE_VERSION_SYSCTL :
+			    c.has_pidinfo ? SB_PROFILE_VERSION_PIDINFO :
 			    c.strict ? SB_PROFILE_VERSION_STRICT : c.has_iokit_open ? SB_PROFILE_VERSION_IOKIT_OPEN :
 			    (c.has_transport ? SB_PROFILE_VERSION_TRANSPORT :
 			    (c.has_mach_lookup ? SB_PROFILE_VERSION_MACH :
