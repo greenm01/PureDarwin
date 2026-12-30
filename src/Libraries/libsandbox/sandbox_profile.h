@@ -52,6 +52,7 @@
 #define SB_PROFILE_VERSION_TASK_PORTS 10
 #define SB_PROFILE_VERSION_EXEC_MODE 11
 #define SB_PROFILE_VERSION_PROC_INFO 12
+#define SB_PROFILE_VERSION_SIGNAL_OTHERS 13
 #define SB_PROFILE_MAX_SIZE   (4 * 1024 * 1024)
 
 /* Operations a rule covers. */
@@ -147,6 +148,7 @@
 #define SB_FILTER_SYSCTL_NAME    23 /* version 8 */
 #define SB_FILTER_SYSCTL_PREFIX  24
 #define SB_FILTER_MACH_GLOBAL_PREFIX 25 /* version 9, literal bytes of a global service name */
+#define SB_FILTER_SIGNAL_OTHERS 26 /* version 13, deny signals to non-self targets */
 
 /*
  * sb_rule.flags, version 6. A rule with SB_RULE_AND is a conjunct of the rule

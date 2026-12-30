@@ -258,7 +258,8 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 	    header->version != SB_PROFILE_VERSION_SYSCTL && header->version != SB_PROFILE_VERSION_MACH_PREFIX &&
 	    header->version != SB_PROFILE_VERSION_TASK_PORTS &&
 	    header->version != SB_PROFILE_VERSION_EXEC_MODE &&
-	    header->version != SB_PROFILE_VERSION_PROC_INFO) ||
+	    header->version != SB_PROFILE_VERSION_PROC_INFO &&
+	    header->version != SB_PROFILE_VERSION_SIGNAL_OTHERS) ||
 	    header->default_action > SB_ACTION_DENY) {
 		goto fail;
 	}
@@ -281,6 +282,14 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 		bool xpc = r->filter == SB_FILTER_XPC_SERVICE_NAME || r->filter == SB_FILTER_XPC_SERVICE_REGEX;
 		bool global_prefix = r->filter == SB_FILTER_MACH_GLOBAL_PREFIX;
 
+		if (r->filter == SB_FILTER_SIGNAL_OTHERS) {
+			if (kp->version < SB_PROFILE_VERSION_SIGNAL_OTHERS || r->ops != SB_OP_SIGNAL ||
+			    r->action != SB_ACTION_DENY || r->flags != 0 || chain != 0 ||
+			    r->str_offset != 0 || r->str_length != 0) {
+				goto fail;
+			}
+			continue;
+		}
 		if ((r->ops & SB_OP_PROC_INFO_OUTSIDE) != 0) {
 			if (chain != 0 || !sb_proc_info_rule_valid(kp->version, r)) {
 				goto fail;
@@ -1756,6 +1765,7 @@ sb_proc_check_signal(kauth_cred_t cred, proc_ident_t instigator,
 		if ((r->ops & SB_OP_SIGNAL) != 0 &&
 		    (r->filter == SB_FILTER_ANY ||
 		    (r->filter == SB_FILTER_SIGNAL_SELF && self) ||
+		    (r->filter == SB_FILTER_SIGNAL_OTHERS && !self) ||
 		    (r->filter == SB_FILTER_SIGNAL_SAME_SANDBOX && same_sandbox))) {
 			action = r->action;
 		}

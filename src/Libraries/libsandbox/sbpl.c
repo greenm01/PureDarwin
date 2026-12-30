@@ -78,6 +78,7 @@ struct compiler {
 	bool has_task_ports;
 	bool has_exec_mode;
 	bool has_proc_info;
+	bool has_signal_others;
 	bool has_transport;
 	bool supports_iokit_open;
 	bool has_iokit_open;
@@ -1957,6 +1958,10 @@ compile_target(struct compiler *c, const struct node *f, uint32_t op, uint8_t ac
 		filter = SB_FILTER_SIGNAL_SELF;
 	} else if (strcmp(target, "same-sandbox") == 0) {
 		filter = SB_FILTER_SIGNAL_SAME_SANDBOX;
+	} else if (c->strict && op == SB_OP_SIGNAL && action == SB_ACTION_DENY &&
+	    strcmp(target, "others") == 0) {
+		filter = SB_FILTER_SIGNAL_OTHERS;
+		c->has_signal_others = true;
 	} else {
 		fail(c, f->line, "unsupported %s target '%s'", what, target);
 		return;
@@ -3225,7 +3230,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.has_proc_info ? SB_PROFILE_VERSION_PROC_INFO :
+			.version = c.has_signal_others ? SB_PROFILE_VERSION_SIGNAL_OTHERS :
+			    c.has_proc_info ? SB_PROFILE_VERSION_PROC_INFO :
 			    c.has_exec_mode ? SB_PROFILE_VERSION_EXEC_MODE :
 			    c.has_task_ports ? SB_PROFILE_VERSION_TASK_PORTS :
 			    c.has_mach_prefix ? SB_PROFILE_VERSION_MACH_PREFIX :
