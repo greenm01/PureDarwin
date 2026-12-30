@@ -74,6 +74,7 @@ struct compiler {
 	bool has_pidinfo;
 	bool has_sysctl_read;
 	bool has_mach_lookup;
+	bool has_mach_prefix;
 	bool has_transport;
 	bool supports_iokit_open;
 	bool has_iokit_open;
@@ -2034,6 +2035,13 @@ compile_filter(struct compiler *c, const struct node *f, uint32_t ops, uint8_t a
 
 		if (strcmp(name, "global-name") == 0) {
 			filter = SB_FILTER_MACH_GLOBAL_NAME;
+		} else if (c->strict && strcmp(name, "global-name-prefix") == 0) {
+			if (ops != mach_ops) {
+				fail(c, f->line, "global-name-prefix requires only Mach operations");
+				return;
+			}
+			filter = SB_FILTER_MACH_GLOBAL_PREFIX;
+			c->has_mach_prefix = true;
 		} else if (strcmp(name, "local-name") == 0) {
 			filter = SB_FILTER_MACH_LOCAL_NAME;
 		} else if (strcmp(name, "xpc-service-name") == 0) {
@@ -3141,7 +3149,8 @@ sbpl_compile_flags(const char *source, const char *const parameters[], const cha
 		size_t rules_size = c.rule_count * sizeof(struct sb_rule);
 		struct sb_profile_header header = {
 			.magic = SB_PROFILE_MAGIC,
-			.version = c.has_sysctl_read ? SB_PROFILE_VERSION_SYSCTL :
+			.version = c.has_mach_prefix ? SB_PROFILE_VERSION_MACH_PREFIX :
+			    c.has_sysctl_read ? SB_PROFILE_VERSION_SYSCTL :
 			    c.has_pidinfo ? SB_PROFILE_VERSION_PIDINFO :
 			    c.strict ? SB_PROFILE_VERSION_STRICT : c.has_iokit_open ? SB_PROFILE_VERSION_IOKIT_OPEN :
 			    (c.has_transport ? SB_PROFILE_VERSION_TRANSPORT :

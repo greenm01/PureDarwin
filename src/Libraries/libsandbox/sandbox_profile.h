@@ -48,6 +48,7 @@
 #define SB_PROFILE_VERSION_PIDINFO 7
 /* Version 8 adds explicit sysctl-read rules to strict profiles. */
 #define SB_PROFILE_VERSION_SYSCTL 8
+#define SB_PROFILE_VERSION_MACH_PREFIX 9
 #define SB_PROFILE_MAX_SIZE   (4 * 1024 * 1024)
 
 /* Operations a rule covers. */
@@ -127,6 +128,7 @@
 #define SB_FILTER_PORT           22
 #define SB_FILTER_SYSCTL_NAME    23 /* version 8 */
 #define SB_FILTER_SYSCTL_PREFIX  24
+#define SB_FILTER_MACH_GLOBAL_PREFIX 25 /* version 9, literal bytes of a global service name */
 
 /*
  * sb_rule.flags, version 6. A rule with SB_RULE_AND is a conjunct of the rule

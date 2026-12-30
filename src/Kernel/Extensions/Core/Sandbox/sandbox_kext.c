@@ -251,7 +251,7 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 	    (header->version != SB_PROFILE_VERSION && header->version != SB_PROFILE_VERSION_SIGNAL &&
 	    header->version != SB_PROFILE_VERSION_MACH && header->version != SB_PROFILE_VERSION_TRANSPORT &&
 	    header->version != SB_PROFILE_VERSION_STRICT && header->version != SB_PROFILE_VERSION_PIDINFO &&
-	    header->version != SB_PROFILE_VERSION_SYSCTL) ||
+	    header->version != SB_PROFILE_VERSION_SYSCTL && header->version != SB_PROFILE_VERSION_MACH_PREFIX) ||
 	    header->default_action > SB_ACTION_DENY) {
 		goto fail;
 	}
@@ -272,6 +272,7 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 		const struct sb_rule *r = &kp->rules[i];
 
 		bool xpc = r->filter == SB_FILTER_XPC_SERVICE_NAME || r->filter == SB_FILTER_XPC_SERVICE_REGEX;
+		bool global_prefix = r->filter == SB_FILTER_MACH_GLOBAL_PREFIX;
 
 		if (sb_rule_check_strict(kp, i, &chain) != 0) {
 			goto fail;
@@ -290,7 +291,12 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 			continue;
 		}
 
-		if (r->action > SB_ACTION_DENY || (r->filter > SB_FILTER_MAX && !xpc && !sb_sysctl_filter(r->filter) &&
+		if (global_prefix && (kp->version < SB_PROFILE_VERSION_MACH_PREFIX ||
+		    r->str_length == 0 || r->flags != 0)) {
+			goto fail;
+		}
+		if (r->action > SB_ACTION_DENY || (r->filter > SB_FILTER_MAX && !xpc && !global_prefix &&
+		    !sb_sysctl_filter(r->filter) &&
 		    (kp->version < SB_PROFILE_VERSION_STRICT || r->filter > SB_FILTER_MAX_STRICT ||
 		    r->filter == SB_FILTER_IOKIT_CONNECTION)) ||
 		    ((r->ops & SB_OP_SIGNAL) != 0 && kp->version < SB_PROFILE_VERSION_SIGNAL) ||
@@ -303,7 +309,7 @@ sb_profile_load(user_addr_t addr, uint64_t size, struct sb_kprofile **out)
 			}
 			continue;
 		}
-		if ((r->filter == SB_FILTER_MACH_GLOBAL_NAME || r->filter == SB_FILTER_MACH_LOCAL_NAME) &&
+		if ((global_prefix || r->filter == SB_FILTER_MACH_GLOBAL_NAME || r->filter == SB_FILTER_MACH_LOCAL_NAME) &&
 		    (kp->version < SB_PROFILE_VERSION_MACH || r->ops == 0 ||
 		    (r->ops & ~(SB_OP_MACH_LOOKUP | SB_OP_MACH_REGISTER)) != 0)) {
 			goto fail;
@@ -1115,6 +1121,8 @@ sb_mach_lookup_denied(kauth_cred_t cred, uint32_t op, uint32_t type, const char 
 			continue;
 		}
 		if (r->filter == SB_FILTER_ANY ||
+		    (type == 2 && r->filter == SB_FILTER_MACH_GLOBAL_PREFIX && r->str_length <= len &&
+		    memcmp(kp->strings + r->str_offset, service, r->str_length) == 0) ||
 		    (((type == 2 && r->filter == SB_FILTER_MACH_GLOBAL_NAME) ||
 		    (type == 3 && r->filter == SB_FILTER_MACH_LOCAL_NAME) ||
 		    (type == 12 && r->filter == SB_FILTER_XPC_SERVICE_NAME && op == SB_OP_MACH_LOOKUP)) &&
