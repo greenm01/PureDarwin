@@ -1530,6 +1530,26 @@ collect_alternatives(struct compiler *c, const struct node *f, uint32_t ops, str
 		uint8_t filter = name[0] == 'f' ? SB_FILTER_FCNTL_COMMAND : SB_FILTER_IOCTL_COMMAND;
 
 		for (size_t i = 1; i < f->count && !c->failed; i++) {
+			const struct node *arg = f->items[i];
+
+			// SBPL spells unsigned ioctl request numbers with a #x prefix.
+			if (filter == SB_FILTER_IOCTL_COMMAND && arg->type == NODE_SYMBOL &&
+			    strncmp(arg->text, "#x", 2) == 0) {
+				const char *digits = arg->text + 2;
+				size_t length = strspn(digits, "0123456789abcdefABCDEF");
+				if (length == 0 || digits[length] != '\0') {
+					fail(c, arg->line, "invalid hexadecimal ioctl command");
+					return;
+				}
+				errno = 0;
+				unsigned long request = strtoul(digits, NULL, 16);
+				if (errno == ERANGE || request > UINT32_MAX) {
+					fail(c, arg->line, "ioctl command exceeds 32 bits");
+					return;
+				}
+				alt_add(a, filter, NULL, (uint32_t)request, false);
+				continue;
+			}
 			struct value v = eval(c, f->items[i]);
 
 			if (c->failed) {
